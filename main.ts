@@ -317,30 +317,60 @@ function propagate(
 }
 
 // Enumerate every placement of a line consistent with the known cells.
-function enumerateLine(line: Int8Array, clue: number[], out: Int8Array[]): void {
+// Prefix sums make each feasibility check O(1); a gap before a block may
+// not contain a FILLED cell (and growing the gap only makes that worse,
+// so the loop breaks), and the blocks still to place must be long enough
+// to cover every FILLED cell left. Returns false when the recursion
+// exceeds ENUM_CALL_LIMIT, in which case the caller falls back to
+// branching on a single cell instead.
+const ENUM_CALL_LIMIT = 50000;
+function enumerateLine(line: Int8Array, clue: number[], out: Int8Array[]): boolean {
   const L = line.length;
   const k = clue.length;
+  const fillPref = new Int32Array(L + 1);
+  const emptyPref = new Int32Array(L + 1);
+  for (let i = 0; i < L; i++) {
+    fillPref[i + 1] = fillPref[i] + (line[i] === FILLED ? 1 : 0);
+    emptyPref[i + 1] = emptyPref[i] + (line[i] === EMPTY ? 1 : 0);
+  }
+  const noFill = (a: number, b: number): boolean => fillPref[b]! - fillPref[a]! === 0;
+  const noEmpty = (a: number, b: number): boolean => emptyPref[b]! - emptyPref[a]! === 0;
+  const suffixLen = new Int32Array(k + 1);
+  for (let j = k - 1; j >= 0; j--) suffixLen[j] = suffixLen[j + 1]! + clue[j]!;
   const cur = new Int8Array(L).fill(EMPTY);
+  let calls = 0;
+  let aborted = false;
   const rec = (j: number, pos: number): void => {
+    if (aborted) return;
+    if (++calls > ENUM_CALL_LIMIT) {
+      aborted = true;
+      return;
+    }
     if (j === k) {
+      // pos may be L+1 when the last block ends exactly at the line's end.
+      if (!noFill(Math.min(pos, L), L)) return;
       for (let i = 0; i < L; i++) if (line[i] !== UNKNOWN && line[i] !== cur[i]) return;
       out.push(cur.slice());
       return;
     }
+    // The separator cell before this block must not be FILLED.
+    if (j > 0 && line[pos - 1] === FILLED) return;
+    // Remaining blocks must cover every FILLED cell still ahead.
+    if (suffixLen[j]! < fillPref[L]! - fillPref[Math.min(pos, L)]!) return;
     const len = clue[j]!;
     let rest = 0;
     for (let t = j + 1; t < k; t++) rest += clue[t]! + 1;
     for (let s = pos; s + len + rest <= L; s++) {
-      let ok = true;
-      for (let c = s; c < s + len; c++) if (line[c] === EMPTY) { ok = false; break; }
-      if (ok && s > 0 && line[s - 1] === FILLED) ok = false;
-      if (!ok) continue;
+      if (!noFill(pos, s)) break;
+      if (!noEmpty(s, s + len)) continue;
       for (let c = s; c < s + len; c++) cur[c] = FILLED;
       rec(j + 1, s + len + 1);
       for (let c = s; c < s + len; c++) cur[c] = EMPTY;
+      if (aborted) return;
     }
   };
   rec(0, 0);
+  return !aborted;
 }
 
 // Probing: try the most-constrained unknown cells both ways (seeded
@@ -506,8 +536,8 @@ function solvePuzzle(p: Puzzle, work: Work, sc: Scratch): Int8Array | null {
     if (exact === null) return null;
     if (exact.count <= PLACEMENT_BRANCH_LIMIT) {
       const placements: Int8Array[] = [];
-      enumerateLine(line, clue, placements);
-      for (const place of placements) {
+      if (enumerateLine(line, clue, placements)) {
+        for (const place of placements) {
         const child = grid.slice();
         seedR.fill(0);
         seedC.fill(0);
@@ -527,10 +557,11 @@ function solvePuzzle(p: Puzzle, work: Work, sc: Scratch): Int8Array | null {
         const found = visit(child, seedR, seedC, depth + 1);
         if (found !== null) return found;
         if (work.exhausted) return null;
+        }
+        return null;
       }
-      return null;
     }
-    // Too many placements: branch on one unknown cell of that line.
+    // Too many placements (or enumeration aborted): branch on one unknown cell of that line.
     let cell = -1;
     if (isRow) {
       for (let x = 0; x < W; x++) if (grid[idx * W + x] === UNKNOWN) { cell = idx * W + x; break; }
